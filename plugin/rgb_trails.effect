@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Store keeps a frame with its foreground as alpha. Draw stacks, from the top: the foreground, three earlier
-// foregrounds in three colors, filled or as outlines of light, and the background, blurred if asked.
+// Store keeps a frame with its foreground as alpha. Draw stacks, from the top: the foreground and the part that is
+// kept as it is, three earlier foregrounds in three colors, filled or as outlines of light, and the background,
+// blurred if asked. Fly adds the outline of one stored frame on its way off, behind the foreground too.
+// OBS binds eight textures to a pass at the most: Draw reads seven.
 
 uniform float4x4 ViewProj;
 uniform texture2d image;  // the picture now
 uniform texture2d depth;  // its inverse depth, stretched over it
 uniform texture2d recent; // the newest stored frame, small: the source of the blur
+uniform texture2d held;   // a stored frame about a tenth of a second old: where the foreground was a moment ago
 uniform texture2d ghost1; // stored frames one, two and three delays old
 uniform texture2d ghost2;
 uniform texture2d ghost3;
+uniform texture2d fly;    // a stored frame whose outline is flying off
+uniform float4 flyAt;     // the sizes of its three outlines now, 1 as they left, and how bright they are
+uniform float2 center;    // they grow away from this point, or shrink toward it
 uniform float scale;      // meters = scale / inverse depth
 uniform float cutoff;     // meters: nearer is foreground
 uniform float opacity;    // of each colored layer
@@ -17,9 +23,12 @@ uniform float4 tint1;     // the colors of the layers one, two and three delays 
 uniform float4 tint2;
 uniform float4 tint3;
 uniform float outline;    // 0: the layers are filled; 1: only their outlines are drawn, as light
-uniform float2 rim;       // an outline's half width in the stored frame
+uniform float2 grain;     // one pixel of a stored frame
+uniform float width;      // an outline's half width, in pixels of a stored frame
+uniform float glow;       // how bright the wider light around an outline is
 uniform float still;      // 0: only what moves is outlined; 1: what stands still too
 uniform float4 area;      // left, top, right, bottom of the part of the picture that gets layers, each 0 to 1
+uniform float4 keep;      // the same four of a part that is never blurred and never under a layer; all 0: none
 
 sampler_state linearClamp {
 	Filter    = Linear;
@@ -74,19 +83,32 @@ float Inside(float2 uv)
 	return from.x * from.y * to.x * to.y;
 }
 
-// How much the foreground changes between four places around a point: 1 on its outline, 0 away from it.
-// Only a clear step counts. A floor or a wall that runs through the cutoff leaves the foreground gradually,
-// and gets no line.
-float Change(float left, float right, float up, float down)
+// 1 inside the part that is kept as it is, 0 outside, blended over 2% of the picture.
+float Kept(float2 uv)
 {
-	return smoothstep(0.3, 0.9, max(max(left, right), max(up, down)) - min(min(left, right), min(up, down)));
+	float2 from = smoothstep(keep.xy - 0.02, keep.xy, uv), to = 1.0 - smoothstep(keep.zw, keep.zw + 0.02, uv);
+	return step(0.0001, keep.z - keep.x) * step(0.0001, keep.w - keep.y) * from.x * from.y * to.x * to.y;
 }
 
-// The outline of a stored foreground: a line, and a wider and fainter glow around it.
+// How much of a line lies on a point. The line runs along the edge of a stored foreground, `wide` pixels of the
+// stored frame to each side of it, and ends over `soft` pixels. The four values are the foreground at the corners
+// of a square around the point, `span` pixels across. Their mean is the foreground smoothed, their differences
+// its slope, and half the way up the slope is the edge: a line drawn there is smooth, where one drawn from the
+// stored pixels themselves has their steps. Only a clear step counts: a floor or a wall that runs through the
+// cutoff leaves the foreground gradually, and gets no line.
 // The textures are read where this is called: a texture is not handed to a function here.
-float Line(float l, float r, float u, float d, float l2, float r2, float u2, float d2)
+float Rim(float tl, float tr, float bl, float br, float span, float wide, float soft)
 {
-	return Change(l, r, u, d) + 0.4 * Change(l2, r2, u2, d2);
+	float2 slope = float2((tr + br) - (tl + bl), (bl + br) - (tl + tr)) / (2.0 * span);
+	float steep = length(slope);
+	float away = abs((tl + tr + bl + br) * 0.25 - 0.5) / max(steep, 0.0001);
+	return smoothstep(0.25, 0.6, steep * span) * (1.0 - smoothstep(wide - soft, wide + soft, away));
+}
+
+// An outline: the line, and a wider and fainter light around it, from a second square three times the size.
+float Line(float tl, float tr, float bl, float br, float tl2, float tr2, float bl2, float br2, float reach)
+{
+	return Rim(tl, tr, bl, br, 2.0 * reach, width, 0.35) + glow * Rim(tl2, tr2, bl2, br2, 6.0 * reach, 1.5 * reach, 1.5 * reach);
 }
 
 float4 PSStore(VertData v_in) : TARGET
@@ -96,43 +118,78 @@ float4 PSStore(VertData v_in) : TARGET
 
 float4 PSTrails(VertData v_in) : TARGET
 {
-	float4 color = image.Sample(linearClamp, v_in.uv);
+	float2 uv = v_in.uv;
+	float4 color = image.Sample(linearClamp, uv);
+	float fore = Foreground(uv), kept = Kept(uv);
 	float3 result = color.rgb;
-	if (texel.x > 0.0)
-		result = Blurred(v_in.uv);
-	float inside = Inside(v_in.uv);
+	if (texel.x > 0.0) {
+		// What is foreground is never blurred, and neither is the kept part. The depth is a frame or two behind
+		// the picture and its edge is unsteady, so the foreground counts two stored pixels wider than it is, and
+		// where it was a moment ago: a moving arm or the rim of a hood stays sharp.
+		float2 gx = float2(2.0 * grain.x, 0.0), gy = float2(0.0, 2.0 * grain.y);
+		float around = max(max(Foreground(uv - gx), Foreground(uv + gx)), max(Foreground(uv - gy), Foreground(uv + gy)));
+		float sharp = max(max(fore, kept), max(around, held.Sample(linearClamp, uv).a));
+		result = lerp(Blurred(uv), color.rgb, sharp);
+	}
+	float inside = Inside(uv);
 	float filled = inside * opacity * (1.0 - outline);
-	result = Layer(result, ghost3.Sample(linearClamp, v_in.uv), tint3.rgb, filled);
-	result = Layer(result, ghost2.Sample(linearClamp, v_in.uv), tint2.rgb, filled);
-	result = Layer(result, ghost1.Sample(linearClamp, v_in.uv), tint1.rgb, filled);
+	result = Layer(result, ghost3.Sample(linearClamp, uv), tint3.rgb, filled);
+	result = Layer(result, ghost2.Sample(linearClamp, uv), tint2.rgb, filled);
+	result = Layer(result, ghost1.Sample(linearClamp, uv), tint1.rgb, filled);
+	// The corners of the square a line is measured in: never nearer than three quarters of a stored pixel, which
+	// is what smooths the steps of the stored foreground.
+	float reach = max(0.75, width);
+	float2 a = reach * grain, b = float2(-a.x, a.y);
 	float light = inside * opacity * outline;
 	if (light > 0.0) {
-		float2 uv = v_in.uv;
-		float2 x = float2(rim.x, 0.0), y = float2(0.0, rim.y);
 		// Where the outline of the foreground is now, no earlier outline is drawn, unless `still` asks for it:
 		// what stands still, a desk or a wall that is nearer than the cutoff, gets no line. Only what moves
 		// leaves one. The reach is that of an outline's glow and a little more.
-		float now = Change(recent.Sample(linearClamp, uv - 4.0 * x).a, recent.Sample(linearClamp, uv + 4.0 * x).a,
-				   recent.Sample(linearClamp, uv - 4.0 * y).a, recent.Sample(linearClamp, uv + 4.0 * y).a);
+		float now = Rim(recent.Sample(linearClamp, uv - 2.0 * a).a, recent.Sample(linearClamp, uv - 2.0 * b).a,
+				recent.Sample(linearClamp, uv + 2.0 * b).a, recent.Sample(linearClamp, uv + 2.0 * a).a,
+				4.0 * reach, 3.0 * reach, reach);
 		float moved = light * (1.0 - now * (1.0 - still));
 		result += tint3.rgb * moved *
-			  Line(ghost3.Sample(linearClamp, uv - x).a, ghost3.Sample(linearClamp, uv + x).a,
-			       ghost3.Sample(linearClamp, uv - y).a, ghost3.Sample(linearClamp, uv + y).a,
-			       ghost3.Sample(linearClamp, uv - 3.0 * x).a, ghost3.Sample(linearClamp, uv + 3.0 * x).a,
-			       ghost3.Sample(linearClamp, uv - 3.0 * y).a, ghost3.Sample(linearClamp, uv + 3.0 * y).a);
+			  Line(ghost3.Sample(linearClamp, uv - a).a, ghost3.Sample(linearClamp, uv - b).a,
+			       ghost3.Sample(linearClamp, uv + b).a, ghost3.Sample(linearClamp, uv + a).a,
+			       ghost3.Sample(linearClamp, uv - 3.0 * a).a, ghost3.Sample(linearClamp, uv - 3.0 * b).a,
+			       ghost3.Sample(linearClamp, uv + 3.0 * b).a, ghost3.Sample(linearClamp, uv + 3.0 * a).a, reach);
 		result += tint2.rgb * moved *
-			  Line(ghost2.Sample(linearClamp, uv - x).a, ghost2.Sample(linearClamp, uv + x).a,
-			       ghost2.Sample(linearClamp, uv - y).a, ghost2.Sample(linearClamp, uv + y).a,
-			       ghost2.Sample(linearClamp, uv - 3.0 * x).a, ghost2.Sample(linearClamp, uv + 3.0 * x).a,
-			       ghost2.Sample(linearClamp, uv - 3.0 * y).a, ghost2.Sample(linearClamp, uv + 3.0 * y).a);
+			  Line(ghost2.Sample(linearClamp, uv - a).a, ghost2.Sample(linearClamp, uv - b).a,
+			       ghost2.Sample(linearClamp, uv + b).a, ghost2.Sample(linearClamp, uv + a).a,
+			       ghost2.Sample(linearClamp, uv - 3.0 * a).a, ghost2.Sample(linearClamp, uv - 3.0 * b).a,
+			       ghost2.Sample(linearClamp, uv + 3.0 * b).a, ghost2.Sample(linearClamp, uv + 3.0 * a).a, reach);
 		result += tint1.rgb * moved *
-			  Line(ghost1.Sample(linearClamp, uv - x).a, ghost1.Sample(linearClamp, uv + x).a,
-			       ghost1.Sample(linearClamp, uv - y).a, ghost1.Sample(linearClamp, uv + y).a,
-			       ghost1.Sample(linearClamp, uv - 3.0 * x).a, ghost1.Sample(linearClamp, uv + 3.0 * x).a,
-			       ghost1.Sample(linearClamp, uv - 3.0 * y).a, ghost1.Sample(linearClamp, uv + 3.0 * y).a);
+			  Line(ghost1.Sample(linearClamp, uv - a).a, ghost1.Sample(linearClamp, uv - b).a,
+			       ghost1.Sample(linearClamp, uv + b).a, ghost1.Sample(linearClamp, uv + a).a,
+			       ghost1.Sample(linearClamp, uv - 3.0 * a).a, ghost1.Sample(linearClamp, uv - 3.0 * b).a,
+			       ghost1.Sample(linearClamp, uv + 3.0 * b).a, ghost1.Sample(linearClamp, uv + 3.0 * a).a, reach);
 	}
-	result += (color.rgb - result) * Foreground(v_in.uv);
+	result += (color.rgb - result) * max(fore, kept);
 	return float4(result, color.a);
+}
+
+// The outline of the foreground as it was at one moment, in the three colors, each growing at its own pace away
+// from the center and fading. Only the part of that moment's foreground that was inside the area flies. It is
+// light added to the picture, and none of it falls on what is in front.
+float4 PSFly(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float reach = max(0.75, width);
+	float2 a = reach * grain, b = float2(-a.x, a.y);
+	float2 p = center + (uv - center) / flyAt.x;
+	float3 light = tint1.rgb * Inside(p) *
+		       Rim(fly.Sample(linearClamp, p - a).a, fly.Sample(linearClamp, p - b).a,
+			   fly.Sample(linearClamp, p + b).a, fly.Sample(linearClamp, p + a).a, 2.0 * reach, width, 0.35);
+	p = center + (uv - center) / flyAt.y;
+	light += tint2.rgb * Inside(p) *
+		 Rim(fly.Sample(linearClamp, p - a).a, fly.Sample(linearClamp, p - b).a,
+		     fly.Sample(linearClamp, p + b).a, fly.Sample(linearClamp, p + a).a, 2.0 * reach, width, 0.35);
+	p = center + (uv - center) / flyAt.z;
+	light += tint3.rgb * Inside(p) *
+		 Rim(fly.Sample(linearClamp, p - a).a, fly.Sample(linearClamp, p - b).a,
+		     fly.Sample(linearClamp, p + b).a, fly.Sample(linearClamp, p + a).a, 2.0 * reach, width, 0.35);
+	return float4(light * flyAt.w * (1.0 - max(Foreground(uv), Kept(uv))), 0.0);
 }
 
 technique Store
@@ -150,5 +207,14 @@ technique Draw
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSTrails(v_in);
+	}
+}
+
+technique Fly
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFly(v_in);
 	}
 }

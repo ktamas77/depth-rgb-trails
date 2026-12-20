@@ -9,6 +9,7 @@
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 #include <obs-module.h>
+#include <util/platform.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -30,12 +31,44 @@ static const float focalOverWidth = 0.7f;
 // trail, three layers 500 ms apart, needs 1.5 s; size the ring from the delay if a larger model makes it too heavy.
 enum { RING = 96 };
 
+// Moments whose outlines can be flying off at one time, each in the three colors.
+enum { FLIGHTS = 3 };
+
+// The looks: named sets of the settings that make one. Choosing one writes its values into those settings, which
+// can then be changed further.
+static const struct {
+	const char *name, *label;
+	double outline, width, glow, zoom;
+} looks[] = {
+	{"filled", "Filled trails", 0.0, 1.5, 0.4, 0.0},
+	{"outlines", "Neon outlines", 1.0, 1.5, 0.4, 0.0},
+	{"thin", "Thin neon outlines", 1.0, 0.45, 0.15, 0.0},
+	{"wide", "Wide neon outlines", 1.0, 3.0, 0.4, 0.0},
+	{"both", "Filled trails and outlines", 0.5, 1.5, 0.4, 0.0},
+	{"fly", "Thin outlines that fly off", 1.0, 0.45, 0.15, 0.6},
+};
+
+static void apply_look(obs_data_t *settings)
+{
+	const char *name = obs_data_get_string(settings, "look");
+	for (size_t i = 0; i < sizeof(looks) / sizeof(*looks); i++)
+		if (strcmp(name, looks[i].name) == 0) {
+			obs_data_set_double(settings, "outline", looks[i].outline);
+			obs_data_set_double(settings, "width", looks[i].width);
+			obs_data_set_double(settings, "glow", looks[i].glow);
+			obs_data_set_double(settings, "zoom", looks[i].zoom);
+		}
+}
+
 @interface TrailsFilter : NSObject {
 @public
 	obs_source_t *source;
 	dispatch_queue_t queue; // loads and runs the model, one block at a time
-	_Atomic(float) cutoff, delay, opacity, blur, outline, rim, still, area[4]; // area: left, top, right, bottom
+	_Atomic(float) cutoff, delay, opacity, blur, outline, rim, glow, still, zoom, life, every;
+	_Atomic(float) area[4], keep[4]; // left, top, right, bottom: of the layers, and of the part that is kept as it is
 	_Atomic(uint32_t) tints[3]; // the colors of the layers, as OBS keeps a color: 0xAABBGGRR
+	_Atomic(int) pulse;         // a program changes it to send an outline off
+	char look[16];              // the look last applied; the thread that updates only
 	atomic_bool busy; // a frame is with the queue
 
 	// Graphics thread only.
@@ -46,6 +79,15 @@ enum { RING = 96 };
 	int head, count;            // the newest frame of the ring, and how many it holds
 	double clock;               // seconds of video so far
 	float shown;                // the opacity drawn, on its way to the one set
+	long stores;                // frames stored so far
+	struct {
+		int frame;   // the place in the ring of the frame whose outline flies
+		long stored; // `stores` when it left: after RING more, that place holds another frame
+		double born; // on `clock`
+	} flights[FLIGHTS];
+	int nextFlight, pulseSeen;
+	double lastFlight; // when the last one left
+	BOOL owed;         // one is to leave as soon as there is a place
 	BOOL fresh;                 // OBS has moved to a new frame since the last one was stored
 	gs_stagesurf_t *stage;
 	gs_texture_t *maskTexture;
@@ -75,6 +117,9 @@ enum { RING = 96 };
 {
 	if ((self = [super init])) {
 		queue = dispatch_queue_create("depth-rgb-trails", DISPATCH_QUEUE_SERIAL);
+		for (int i = 0; i < FLIGHTS; i++)
+			flights[i].born = -1e9;
+		lastFlight = -1e9;
 		pthread_mutex_init(&lock, NULL);
 	}
 	return self;
@@ -242,6 +287,30 @@ enum { RING = 96 };
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "cutoff"), atomic_load(&cutoff));
 }
 
+/// The uniforms that Draw and Fly both read. An effect forgets every value when a technique ends, so they are set
+/// before each.
+- (void)bindLayers:(gs_texture_t *)recent
+{
+	static const char *const tintNames[] = {"tint1", "tint2", "tint3"};
+	for (int i = 0; i < 3; i++) {
+		struct vec4 tint;
+		vec4_from_rgba(&tint, atomic_load(&tints[i]));
+		gs_effect_set_vec4(gs_effect_get_param_by_name(effect, tintNames[i]), &tint);
+	}
+	struct vec2 grain; // one pixel of a stored frame
+	vec2_set(&grain, 1.0f / gs_texture_get_width(recent), 1.0f / gs_texture_get_height(recent));
+	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "grain"), &grain);
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "width"), atomic_load(&rim));
+	struct vec4 box;
+	vec4_set(&box, atomic_load(&area[0]), atomic_load(&area[1]), atomic_load(&area[2]), atomic_load(&area[3]));
+	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "area"), &box);
+	struct vec2 center; // of the area: the flying outlines grow away from it
+	vec2_set(&center, (box.x + box.z) / 2.0f, (box.y + box.w) / 2.0f);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "center"), &center);
+	vec4_set(&box, atomic_load(&keep[0]), atomic_load(&keep[1]), atomic_load(&keep[2]), atomic_load(&keep[3]));
+	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "keep"), &box);
+}
+
 /// Adds `picture` to the ring, scaled to the model's `w` x `h`, with what is foreground now as its alpha.
 - (void)storeWidth:(int)w height:(int)h
 {
@@ -264,10 +333,34 @@ enum { RING = 96 };
 		gs_texrender_end(ring[next]);
 		head = next;
 		times[head] = clock;
+		stores++;
 		if (count < RING)
 			count++;
 	}
 	gs_blend_state_pop();
+}
+
+/// Once per stored frame: sends the outline of the newest frame off, if one is due. One is due when a program
+/// changed `pulse`, and every `every` seconds while the layers show. They leave a third of their life apart at
+/// the least, so that there is always a place: a press that comes sooner waits that long.
+- (void)launch
+{
+	int told = atomic_load(&pulse);
+	double gap = atomic_load(&every), span = atomic_load(&life);
+	if (told != pulseSeen)
+		owed = YES;
+	pulseSeen = told;
+	if (gap > 0.0 && atomic_load(&opacity) > 0.02f && clock - lastFlight >= gap)
+		owed = YES;
+	if (atomic_load(&zoom) == 0.0f)
+		owed = NO;
+	if (!owed || clock - lastFlight < span / FLIGHTS)
+		return;
+	owed = NO;
+	flights[nextFlight].frame = head;
+	flights[nextFlight].stored = stores;
+	flights[nextFlight].born = lastFlight = clock;
+	nextFlight = (nextFlight + 1) % FLIGHTS;
 }
 
 /// Copies the newest frame of the ring into `input`, for the model.
@@ -335,6 +428,8 @@ enum { RING = 96 };
 		pthread_mutex_unlock(&lock);
 		if (maskTexture) {
 			[self storeWidth:w height:h];
+			if (count)
+				[self launch];
 			if (count && !atomic_exchange(&busy, true)) {
 				if ([self handOverWidth:w height:h])
 					dispatch_async(queue, ^{
@@ -366,25 +461,37 @@ enum { RING = 96 };
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "ghost3"), [self frameAged:3 * step]);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), shown);
 	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "texel"), &texel);
-	static const char *const tintNames[] = {"tint1", "tint2", "tint3"};
-	for (int i = 0; i < 3; i++) {
-		struct vec4 tint;
-		vec4_from_rgba(&tint, atomic_load(&tints[i]));
-		gs_effect_set_vec4(gs_effect_get_param_by_name(effect, tintNames[i]), &tint);
-	}
-	struct vec2 reach; // an outline's half width, in the stored frame
-	float half = atomic_load(&rim);
-	vec2_set(&reach, half / gs_texture_get_width(recent), half / gs_texture_get_height(recent));
+	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "held"), [self frameAged:0.1]);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "outline"), atomic_load(&outline));
-	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "rim"), &reach);
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "glow"), atomic_load(&glow));
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "still"), atomic_load(&still));
-	struct vec4 box;
-	vec4_set(&box, atomic_load(&area[0]), atomic_load(&area[1]), atomic_load(&area[2]), atomic_load(&area[3]));
-	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "area"), &box);
+	[self bindLayers:recent];
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	while (gs_effect_loop(effect, "Draw"))
 		gs_draw_sprite(image, 0, sw, sh);
+	// The outlines that are flying off, each a pass of light added to the picture: OBS binds eight textures to
+	// a pass, and the pass above has seven. One is quick at first and slows, and fades as it goes. Its three
+	// colors go at three paces, so they leave as one line and come apart.
+	// ponytail: at 60 frames a second the ring holds 1.6 s, and a flight that lasts longer ends there.
+	float grow = atomic_load(&zoom);
+	double span = atomic_load(&life);
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ONE);
+	for (int i = 0; i < FLIGHTS && grow != 0.0f && span > 0.0; i++) {
+		double age = (clock - flights[i].born) / span;
+		if (age >= 1.0 || stores - flights[i].stored >= RING - 1)
+			continue;
+		float gone = (float)(1.0 - (1.0 - age) * (1.0 - age)); // how far it has come, 0 to 1
+		struct vec4 at;
+		vec4_set(&at, fmaxf(0.05f, 1.0f + grow * gone * 0.55f), fmaxf(0.05f, 1.0f + grow * gone * 0.8f),
+			 fmaxf(0.05f, 1.0f + grow * gone * 1.05f), shown * (float)((1.0 - age) * (1.0 - age)));
+		[self bind:image];
+		[self bindLayers:recent];
+		gs_effect_set_texture(gs_effect_get_param_by_name(effect, "fly"), gs_texrender_get_texture(ring[flights[i].frame]));
+		gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "flyAt"), &at);
+		while (gs_effect_loop(effect, "Fly"))
+			gs_draw_sprite(image, 0, sw, sh);
+	}
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(srgb);
 }
@@ -399,16 +506,30 @@ static const char *filter_name(void *unused)
 static void filter_update(void *data, obs_data_t *settings)
 {
 	TrailsFilter *filter = (__bridge TrailsFilter *)data;
+	// A look that a program has just set, over obs-websocket, is applied here: the dialog applies its own.
+	const char *look = obs_data_get_string(settings, "look");
+	if (strcmp(look, filter->look) != 0) {
+		snprintf(filter->look, sizeof(filter->look), "%s", look);
+		apply_look(settings);
+	}
 	atomic_store(&filter->cutoff, (float)obs_data_get_double(settings, "cutoff"));
 	atomic_store(&filter->delay, (float)obs_data_get_int(settings, "delay") / 1000.0f);
 	atomic_store(&filter->opacity, (float)obs_data_get_double(settings, "opacity"));
 	atomic_store(&filter->blur, (float)obs_data_get_double(settings, "blur"));
 	atomic_store(&filter->outline, (float)obs_data_get_double(settings, "outline"));
 	atomic_store(&filter->rim, (float)obs_data_get_double(settings, "width"));
+	atomic_store(&filter->glow, (float)obs_data_get_double(settings, "glow"));
 	atomic_store(&filter->still, (float)obs_data_get_double(settings, "still"));
+	atomic_store(&filter->zoom, (float)obs_data_get_double(settings, "zoom"));
+	atomic_store(&filter->life, (float)obs_data_get_double(settings, "life"));
+	atomic_store(&filter->every, (float)obs_data_get_double(settings, "every"));
+	atomic_store(&filter->pulse, (int)obs_data_get_int(settings, "pulse"));
 	static const char *const sides[] = {"left", "top", "right", "bottom"};
-	for (int i = 0; i < 4; i++)
+	static const char *const kept[] = {"keep_left", "keep_top", "keep_right", "keep_bottom"};
+	for (int i = 0; i < 4; i++) {
 		atomic_store(&filter->area[i], (float)obs_data_get_double(settings, sides[i]));
+		atomic_store(&filter->keep[i], (float)obs_data_get_double(settings, kept[i]));
+	}
 	atomic_store(&filter->tints[0], (uint32_t)obs_data_get_int(settings, "color1"));
 	atomic_store(&filter->tints[1], (uint32_t)obs_data_get_int(settings, "color2"));
 	atomic_store(&filter->tints[2], (uint32_t)obs_data_get_int(settings, "color3"));
@@ -423,14 +544,21 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 	TrailsFilter *filter = [TrailsFilter new];
 	filter->source = source;
 	char *path = obs_module_file("rgb_trails.effect");
+	char *text = path ? os_quick_read_utf8_file(path) : NULL;
 	char *error = NULL;
 	obs_enter_graphics();
-	filter->effect = gs_effect_create_from_file(path, &error);
+	// From its text, without the file's name: an effect made from a file is kept by OBS under that name for as
+	// long as it runs, is handed to every filter added later, and is not freed when a filter is removed.
+	filter->effect = text ? gs_effect_create(text, NULL, &error) : NULL;
 	obs_leave_graphics();
 	if (!filter->effect)
 		blog(LOG_ERROR, "[depth-rgb-trails] cannot load rgb_trails.effect: %s", error ? error : "no such file");
 	bfree(path);
+	bfree(text);
 	bfree(error);
+	// The look that was saved is not applied again: what was changed after choosing it stays.
+	snprintf(filter->look, sizeof(filter->look), "%s", obs_data_get_string(settings, "look"));
+	filter->pulseSeen = (int)obs_data_get_int(settings, "pulse");
 	filter_update((__bridge void *)filter, settings);
 	return (__bridge_retained void *)filter;
 }
@@ -474,7 +602,12 @@ static void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "blur", 0.0);
 	obs_data_set_default_double(settings, "outline", 0.0);
 	obs_data_set_default_double(settings, "width", 1.5);
+	obs_data_set_default_double(settings, "glow", 0.4);
 	obs_data_set_default_double(settings, "still", 1.0);
+	obs_data_set_default_string(settings, "look", "");
+	obs_data_set_default_double(settings, "zoom", 0.0);
+	obs_data_set_default_double(settings, "life", 1.2);
+	obs_data_set_default_double(settings, "every", 0.5);
 	obs_data_set_default_double(settings, "left", 0.0);
 	obs_data_set_default_double(settings, "top", 0.0);
 	obs_data_set_default_double(settings, "right", 1.0);
@@ -482,6 +615,12 @@ static void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "color1", 0xFF0000FF); // red, blue, green
 	obs_data_set_default_int(settings, "color2", 0xFFFF0000);
 	obs_data_set_default_int(settings, "color3", 0xFF00FF00);
+}
+
+static bool look_chosen(obs_properties_t *properties, obs_property_t *property, obs_data_t *settings)
+{
+	apply_look(settings);
+	return true; // show the values it wrote
 }
 
 static obs_properties_t *filter_properties(void *unused)
@@ -501,14 +640,27 @@ static obs_properties_t *filter_properties(void *unused)
 	obs_properties_add_color(properties, "color1", "Color of the first layer");
 	obs_properties_add_color(properties, "color2", "Color of the second layer");
 	obs_properties_add_color(properties, "color3", "Color of the third layer");
+	obs_property_t *look = obs_properties_add_list(properties, "look", "Look", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(look, "As set below", "");
+	for (size_t i = 0; i < sizeof(looks) / sizeof(*looks); i++)
+		obs_property_list_add_string(look, looks[i].label, looks[i].name);
+	obs_property_set_modified_callback(look, look_chosen);
 	obs_properties_add_float_slider(properties, "outline", "Outlines (0: filled layers, 1: outlines only)", 0.0, 1.0, 0.05);
-	obs_properties_add_float_slider(properties, "width", "Outline width", 0.5, 4.0, 0.25);
+	obs_properties_add_float_slider(properties, "width", "Outline width", 0.25, 4.0, 0.05);
+	obs_properties_add_float_slider(properties, "glow", "Light around an outline", 0.0, 1.0, 0.05);
 	obs_properties_add_float_slider(properties, "still", "Outline what stands still too (0: only what moves)", 0.0, 1.0, 0.05);
+	obs_properties_add_float_slider(properties, "zoom", "Outlines fly off: how much they grow (0: none; below 0 they shrink)", -0.9, 2.0, 0.05);
+	obs_properties_add_float_slider(properties, "life", "A flying outline lasts (seconds)", 0.3, 2.5, 0.1);
+	obs_properties_add_float_slider(properties, "every", "One flies off every (seconds; 0: only when a program says)", 0.0, 3.0, 0.1);
 	obs_properties_add_float_slider(properties, "left", "Layers from the left edge at", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(properties, "right", "Layers to the right edge at", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(properties, "top", "Layers from the top edge at", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(properties, "bottom", "Layers to the bottom edge at", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(properties, "blur", "Background blur (0 is off)", 0.0, 4.0, 0.25);
+	obs_properties_add_float_slider(properties, "keep_left", "Never blurred: from the left edge at", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "keep_right", "Never blurred: to the right edge at (0: no such part)", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "keep_top", "Never blurred: from the top edge at", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "keep_bottom", "Never blurred: to the bottom edge at", 0.0, 1.0, 0.01);
 	return properties;
 }
 

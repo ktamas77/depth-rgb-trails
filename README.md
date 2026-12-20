@@ -10,7 +10,7 @@ The filter stacks five layers, from the top:
 4. the foreground three delays ago, in green
 5. the background, optionally blurred
 
-The three colors can be changed, and each copy can be drawn as a neon outline instead of a filled shape, or as both.
+The three colors can be changed, and each copy can be drawn as a neon outline instead of a filled shape, or as both. An outline can also fly off: it leaves the person, grows and fades. The looks are a list in the filter, and a program can switch between them.
 
 What counts as foreground is decided by distance: everything nearer than a cutoff. The distance comes from Apple's [Depth Pro 2](https://github.com/apple-aiml-research/ml-depth-pro-2), a model that estimates the depth of every pixel from an ordinary camera picture, run on the Mac with Core ML.
 
@@ -55,17 +55,25 @@ In OBS, right-click a source, choose **Filters**, and under Effect Filters add *
 | Delay between layers | 150 ms | How far each colored copy is behind the one before, from 20 to 500 ms. |
 | Layer opacity | 0.6 | How solid each colored copy is. 0 hides the copies and leaves the blur. |
 | Color of the first, second, third layer | red, blue, green | |
+| Look | As set below | A ready-made choice for the four settings under it: filled trails, neon outlines, thin neon outlines, wide neon outlines, filled trails and outlines, thin outlines that fly off. Choosing one writes Outlines, Outline width, Light around an outline and how much the outlines grow. Each of them can be changed afterwards. |
 | Outlines | 0 | 0 draws each copy filled, 1 draws only its outline, as light; between the two, both. |
-| Outline width | 1.5 | How far an outline reaches to each side, in pixels of the model's input. At 640x360, 1.5 is a line some 6 pixels wide in a 1920-wide picture. |
+| Outline width | 1.5 | Half the width of the line, in pixels of the model's input. At 640x360, 1.5 is a line some 9 pixels wide in a 1920-wide picture, and 0.45 one of some 3. |
+| Light around an outline | 0.4 | A soft glow around the line, three times as wide. 0 leaves the bare line. |
 | Outline what stands still too | 1 | At 1 everything nearer than the cutoff has an outline, which splits into its three colors when it moves. At 0 only what moves has one. |
+| Outlines fly off: how much they grow | 0 | Above 0, the outline of one moment leaves the person, grows about the middle of the layers' part of the picture and fades, each of its three colors at its own pace. 0 is off. Below 0 it shrinks instead, and is then mostly hidden behind the person. |
+| A flying outline lasts | 1.2 s | |
+| One flies off every | 0.5 s | While the layers show. At 0 one flies off only when a program says so. Three are in the air at the most. |
 | Layers from the left, to the right, from the top, to the bottom edge at | 0, 1, 0, 1 | The part of the picture that gets copies and outlines, as fractions of its width and height. Put it around the person, and furniture that stands at the cutoff stays out of the layers. The blur is not limited by it. |
-| Background blur | 0 | 0 is off; up to 4. |
+| Background blur | 0 | 0 is off; up to 4. The foreground is never blurred, nor a thin margin around it. |
+| Never blurred: from the left, to the right, from the top, to the bottom edge at | 0, 0, 0, 0 | A part of the picture that stays as the camera shows it, with no blur and no layer on it: an instrument on the desk, for one. With the right edge at 0 there is no such part. |
 
 Each filled copy shows the foreground in shades of its color, never darker than a third, so that dark clothes still leave a trail. An outline is drawn where the foreground ends against something clearly farther away; a floor or a wall that runs through the cutoff gets none.
 
 ### Setting it from a program
 
 Opacity and the three colors can follow music or anything else: a program sets them over [obs-websocket](https://github.com/obsproject/obs-websocket) with `SetSourceFilterSettings` (`opacity`, and `color1`, `color2`, `color3` as OBS keeps a color, `0xAABBGGRR`). The model is not loaded again for such a change, and the opacity eases to a new value in about a tenth of a second, so ten values a second look continuous.
+
+The other settings go the same way. `look` takes a look by its name: `filled`, `outlines`, `thin`, `wide`, `both`, `fly`. A call that changes the look should not carry `outline`, `width`, `glow` or `zoom` as well: the look writes them, and its values win. `pulse` is any whole number, and each time it changes one outline flies off, if they grow at all: a note, a beat, a key. `keep_left`, `keep_top`, `keep_right` and `keep_bottom` move the part that is never blurred.
 
 ## Preview without OBS
 
