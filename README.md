@@ -67,6 +67,8 @@ In OBS, right-click a source, choose **Filters**, and under Effect Filters add *
 | Background blur | 0 | 0 is off; up to 4. The foreground is never blurred, nor a thin margin around it. |
 | Never blurred: from the left, to the right, from the top, to the bottom edge at | 0, 0, 0, 0 | A part of the picture that stays as the camera shows it, with no blur and no layer on it: an instrument on the desk, for one. With the right edge at 0 there is no such part. |
 
+A change of look, or of the outlines' share, width or glow, is drawn over about half a second, and an outline that is already flying keeps the growth and the width it left with. So a look can be switched while the layers show: the old one hands over to the new one.
+
 Each filled copy shows the foreground in shades of its color, never darker than a third, so that dark clothes still leave a trail. An outline is drawn where the foreground ends against something clearly farther away; a floor or a wall that runs through the cutoff gets none.
 
 ### Setting it from a program

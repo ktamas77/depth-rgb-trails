@@ -79,11 +79,13 @@ static void apply_look(obs_data_t *settings)
 	int head, count;            // the newest frame of the ring, and how many it holds
 	double clock;               // seconds of video so far
 	float shown;                // the opacity drawn, on its way to the one set
+	float eased[3];             // outline, width and glow as drawn, on their way to the ones set
 	long stores;                // frames stored so far
 	struct {
 		int frame;   // the place in the ring of the frame whose outline flies
 		long stored; // `stores` when it left: after RING more, that place holds another frame
 		double born; // on `clock`
+		float zoom, width; // as set when it left: a look that comes later does not change one in the air
 	} flights[FLIGHTS];
 	int nextFlight, pulseSeen;
 	double lastFlight; // when the last one left
@@ -300,7 +302,7 @@ static void apply_look(obs_data_t *settings)
 	struct vec2 grain; // one pixel of a stored frame
 	vec2_set(&grain, 1.0f / gs_texture_get_width(recent), 1.0f / gs_texture_get_height(recent));
 	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "grain"), &grain);
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "width"), atomic_load(&rim));
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "width"), eased[1]);
 	struct vec4 box;
 	vec4_set(&box, atomic_load(&area[0]), atomic_load(&area[1]), atomic_load(&area[2]), atomic_load(&area[3]));
 	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "area"), &box);
@@ -360,6 +362,8 @@ static void apply_look(obs_data_t *settings)
 	flights[nextFlight].frame = head;
 	flights[nextFlight].stored = stores;
 	flights[nextFlight].born = lastFlight = clock;
+	flights[nextFlight].zoom = atomic_load(&zoom);
+	flights[nextFlight].width = atomic_load(&rim);
 	nextFlight = (nextFlight + 1) % FLIGHTS;
 }
 
@@ -462,8 +466,8 @@ static void apply_look(obs_data_t *settings)
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), shown);
 	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "texel"), &texel);
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "held"), [self frameAged:0.1]);
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "outline"), atomic_load(&outline));
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "glow"), atomic_load(&glow));
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "outline"), eased[0]);
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "glow"), eased[2]);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "still"), atomic_load(&still));
 	[self bindLayers:recent];
 	gs_blend_state_push();
@@ -474,12 +478,12 @@ static void apply_look(obs_data_t *settings)
 	// a pass, and the pass above has seven. One is quick at first and slows, and fades as it goes. Its three
 	// colors go at three paces, so they leave as one line and come apart.
 	// ponytail: at 60 frames a second the ring holds 1.6 s, and a flight that lasts longer ends there.
-	float grow = atomic_load(&zoom);
 	double span = atomic_load(&life);
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ONE);
-	for (int i = 0; i < FLIGHTS && grow != 0.0f && span > 0.0; i++) {
+	for (int i = 0; i < FLIGHTS && span > 0.0; i++) {
+		float grow = flights[i].zoom;
 		double age = (clock - flights[i].born) / span;
-		if (age >= 1.0 || stores - flights[i].stored >= RING - 1)
+		if (grow == 0.0f || age >= 1.0 || stores - flights[i].stored >= RING - 1)
 			continue;
 		float gone = (float)(1.0 - (1.0 - age) * (1.0 - age)); // how far it has come, 0 to 1
 		struct vec4 at;
@@ -487,6 +491,7 @@ static void apply_look(obs_data_t *settings)
 			 fmaxf(0.05f, 1.0f + grow * gone * 1.05f), shown * (float)((1.0 - age) * (1.0 - age)));
 		[self bind:image];
 		[self bindLayers:recent];
+		gs_effect_set_float(gs_effect_get_param_by_name(effect, "width"), flights[i].width);
 		gs_effect_set_texture(gs_effect_get_param_by_name(effect, "fly"), gs_texrender_get_texture(ring[flights[i].frame]));
 		gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "flyAt"), &at);
 		while (gs_effect_loop(effect, "Fly"))
@@ -560,6 +565,9 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 	snprintf(filter->look, sizeof(filter->look), "%s", obs_data_get_string(settings, "look"));
 	filter->pulseSeen = (int)obs_data_get_int(settings, "pulse");
 	filter_update((__bridge void *)filter, settings);
+	filter->eased[0] = atomic_load(&filter->outline); // what is drawn starts at what is set
+	filter->eased[1] = atomic_load(&filter->rim);
+	filter->eased[2] = atomic_load(&filter->glow);
 	return (__bridge_retained void *)filter;
 }
 
@@ -587,6 +595,12 @@ static void filter_tick(void *data, float seconds)
 	// The opacity eases to its setting in about a tenth of a second: a value that a program sends ten times a
 	// second, to follow music, does not step.
 	filter->shown += (atomic_load(&filter->opacity) - filter->shown) * (1.0f - expf(-seconds / 0.08f));
+	// The outline's settings ease too, in about half a second: a new look is a handover, not a cut. An outline
+	// that is in the air keeps the growth and the width it left with.
+	float part = 1.0f - expf(-seconds / 0.15f);
+	filter->eased[0] += (atomic_load(&filter->outline) - filter->eased[0]) * part;
+	filter->eased[1] += (atomic_load(&filter->rim) - filter->eased[1]) * part;
+	filter->eased[2] += (atomic_load(&filter->glow) - filter->eased[2]) * part;
 }
 
 static void filter_render(void *data, gs_effect_t *unused)
