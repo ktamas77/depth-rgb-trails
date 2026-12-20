@@ -58,13 +58,24 @@ float Foreground(float2 uv)
 
 // A 5x5 tent over the small frame.
 // ponytail: the small frame includes the foreground, so its colors bleed a little into the blur around it.
+// The room, blurred. What was foreground in that stored frame takes no part in it: otherwise a dark figure leaves
+// a dark haze around itself on a bright wall, and its edge looks soft. Deep inside the foreground there is no
+// room to take from, and the plain blur stands in: it is not seen there.
 float3 Blurred(float2 uv)
 {
 	float3 sum = float3(0.0, 0.0, 0.0);
+	float3 plain = float3(0.0, 0.0, 0.0);
+	float weight = 0.0;
 	for (float y = -2.0; y <= 2.0; y += 1.0)
-		for (float x = -2.0; x <= 2.0; x += 1.0)
-			sum += recent.Sample(linearClamp, uv + float2(x, y) * texel).rgb * (3.0 - abs(x)) * (3.0 - abs(y));
-	return sum / 81.0;
+		for (float x = -2.0; x <= 2.0; x += 1.0) {
+			float4 tap = recent.Sample(linearClamp, uv + float2(x, y) * texel);
+			float w = (3.0 - abs(x)) * (3.0 - abs(y));
+			float room = w * (1.0 - tap.a) * (1.0 - tap.a);
+			sum += tap.rgb * room;
+			weight += room;
+			plain += tap.rgb * w;
+		}
+	return lerp(plain / 81.0, sum / max(weight, 0.001), saturate(weight / 4.0));
 }
 
 // One colored layer over what is below it: the stored foreground in shades of `tint`, never darker than a third,
