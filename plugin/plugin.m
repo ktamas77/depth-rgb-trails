@@ -4,10 +4,12 @@
 // red, then blue, then green, each later than the one before, between the foreground and the background. Standing
 // still, the copies sit hidden behind the foreground; moving, they follow it. The distance comes from Depth Pro 2,
 // run with Core ML on a background queue: the picture keeps the source's size and frame rate, and the mask follows
-// it at the model's.
+// it at the model's. Asked to, it gives the layers to people only: Apple's Vision says where they are, beside the model.
 
 #import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <Vision/Vision.h>
 #include <obs-module.h>
 #include <util/platform.h>
 #include <pthread.h>
@@ -60,10 +62,48 @@ static void apply_look(obs_data_t *settings)
 		}
 }
 
+/// Leaves of `m`, which is `w` x `h` and says how sure a person is at each point, only its largest patch, as 255: a
+/// patch is the points that are at least half sure and touch. In a dark room a laptop's lid can pass for a person,
+/// and it is a patch of its own.
+/// ponytail: a hand that rests on such a thing joins the two into one patch; and with nobody in the picture the
+/// largest patch is that thing. Choose the patch behind the part that is kept as it is, if either shows.
+static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo)
+{
+	int n = w * h, best = 0, most = 0, patches = 0;
+	memset(label, 0, (size_t)n * sizeof(*label));
+	for (int i = 0; i < n; i++) {
+		if (m[i] < 128 || label[i])
+			continue;
+		int size = 0, top = 0;
+		label[i] = ++patches;
+		todo[top++] = i;
+		while (top) {
+			int at = todo[--top], x = at % w;
+			int next[4] = {x > 0 ? at - 1 : -1, x < w - 1 ? at + 1 : -1, at - w, at + w < n ? at + w : -1};
+			size++;
+			for (int k = 0; k < 4; k++)
+				if (next[k] >= 0 && m[next[k]] >= 128 && !label[next[k]]) {
+					label[next[k]] = patches;
+					todo[top++] = next[k];
+				}
+		}
+		if (size > most) {
+			most = size;
+			best = patches;
+		}
+	}
+	for (int i = 0; i < n; i++)
+		m[i] = best && label[i] == best ? 255 : 0;
+	return most;
+}
+
 @interface TrailsFilter : NSObject {
 @public
 	obs_source_t *source;
 	dispatch_queue_t queue; // loads and runs the model, one block at a time
+	dispatch_queue_t eyes;  // looks for people, one frame at a time, beside the model
+	_Atomic(float) people;  // 0: all that is nearer than the cutoff gets the layers; 1: only the people among it
+	atomic_bool looking;    // a frame is with `eyes`
 	_Atomic(float) cutoff, delay, opacity, blur, outline, rim, glow, still, zoom, life, every;
 	_Atomic(float) area[4], keep[4]; // left, top, right, bottom: of the layers, and of the part that is kept as it is
 	_Atomic(uint32_t) tints[3]; // the colors of the layers, as OBS keeps a color: 0xAABBGGRR
@@ -93,12 +133,26 @@ static void apply_look(obs_data_t *settings)
 	BOOL fresh;                 // OBS has moved to a new frame since the last one was stored
 	gs_stagesurf_t *stage;
 	gs_texture_t *maskTexture;
+	gs_texture_t *peopleTexture;
 
-	pthread_mutex_t lock; // guards the five below
+	pthread_mutex_t lock; // guards the nine below
 	int width, height;    // the model's input size, 0 until a model is loaded
 	uint8_t *input;       // RGBA, the frame the model runs on next
 	_Float16 *mask;       // inverse depth of the last frame it ran on
 	BOOL maskDirty;
+	uint8_t *person;      // where the people are in the last frame looked at, 255 on them
+	int personWidth, personHeight;
+	BOOL personDirty;
+
+	// `eyes` only.
+	VNGeneratePersonSegmentationRequest *finder;
+	CVPixelBufferRef seen; // the frame it looks at, BGRA
+	uint8_t *sight;        // its answer, while the largest patch is found in it
+	int32_t *label, *todo; // and what that needs
+	int sightSize;         // points in each of the three
+	int looks;             // frames looked at
+	uint64_t looked;       // nanoseconds in those after the first ten
+	BOOL blind;            // Vision gave no answer: it is not asked again
 
 	// Queue only.
 	MLModel *model;
@@ -119,6 +173,7 @@ static void apply_look(obs_data_t *settings)
 {
 	if ((self = [super init])) {
 		queue = dispatch_queue_create("depth-rgb-trails", DISPATCH_QUEUE_SERIAL);
+		eyes = dispatch_queue_create("depth-rgb-trails-people", DISPATCH_QUEUE_SERIAL);
 		for (int i = 0; i < FLIGHTS; i++)
 			flights[i].born = -1e9;
 		lastFlight = -1e9;
@@ -132,6 +187,11 @@ static void apply_look(obs_data_t *settings)
 	pthread_mutex_destroy(&lock);
 	free(input);
 	free(mask);
+	free(person);
+	free(sight);
+	free(label);
+	free(todo);
+	CVPixelBufferRelease(seen);
 }
 
 - (void)unload
@@ -255,6 +315,91 @@ static void apply_look(obs_data_t *settings)
 	}];
 }
 
+/// On `eyes`: finds the people in `input`, and leaves where they are in `person`.
+- (void)findPeople
+{
+	if (blind)
+		return;
+	pthread_mutex_lock(&lock);
+	int w = width, h = height;
+	if (w && (!seen || CVPixelBufferGetWidth(seen) != (size_t)w || CVPixelBufferGetHeight(seen) != (size_t)h)) {
+		CVPixelBufferRelease(seen);
+		seen = NULL;
+		CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, NULL, &seen);
+	}
+	if (w && seen) {
+		CVPixelBufferLockBaseAddress(seen, 0);
+		uint8_t *rows = CVPixelBufferGetBaseAddress(seen);
+		size_t stride = CVPixelBufferGetBytesPerRow(seen);
+		for (int y = 0; y < h; y++) {
+			const uint8_t *rgba = input + (size_t)4 * w * y;
+			uint8_t *bgra = rows + stride * y;
+			for (int x = 0; x < w; x++, rgba += 4, bgra += 4) {
+				bgra[0] = rgba[2];
+				bgra[1] = rgba[1];
+				bgra[2] = rgba[0];
+				bgra[3] = 255;
+			}
+		}
+		CVPixelBufferUnlockBaseAddress(seen, 0);
+	}
+	pthread_mutex_unlock(&lock);
+	if (!w || !seen)
+		return;
+
+	if (!finder) {
+		finder = [VNGeneratePersonSegmentationRequest new];
+		// Of its three: the fast one finds nobody in a dark room, and the accurate one takes 70 ms a frame and more.
+		finder.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+		finder.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+	}
+	NSError *error;
+	uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	BOOL asked = [[[VNImageRequestHandler alloc] initWithCVPixelBuffer:seen options:@{}] performRequests:@[finder] error:&error];
+	CVPixelBufferRef found = asked ? finder.results.firstObject.pixelBuffer : NULL;
+	int fw = found ? (int)CVPixelBufferGetWidth(found) : 0, fh = found ? (int)CVPixelBufferGetHeight(found) : 0;
+	if (!fw || !fh) {
+		blog(LOG_ERROR, "[depth-rgb-trails] Vision does not say where people are (%s): all of the foreground gets the layers",
+		     error ? error.localizedDescription.UTF8String : "no answer");
+		blind = YES;
+		pthread_mutex_lock(&lock);
+		if (person)
+			memset(person, 255, (size_t)personWidth * personHeight);
+		personDirty = person != NULL;
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	if (sightSize != fw * fh) {
+		sightSize = fw * fh;
+		sight = realloc(sight, (size_t)sightSize);
+		label = realloc(label, (size_t)sightSize * sizeof(*label));
+		todo = realloc(todo, (size_t)sightSize * sizeof(*todo));
+	}
+	CVPixelBufferLockBaseAddress(found, kCVPixelBufferLock_ReadOnly);
+	const uint8_t *answer = CVPixelBufferGetBaseAddress(found);
+	size_t stride = CVPixelBufferGetBytesPerRow(found);
+	for (int y = 0; y < fh; y++)
+		memcpy(sight + (size_t)fw * y, answer + stride * y, (size_t)fw);
+	CVPixelBufferUnlockBaseAddress(found, kCVPixelBufferLock_ReadOnly);
+	int size = largest_patch(sight, fw, fh, label, todo);
+	if (++looks > 10)
+		looked += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+	if (looks == 110) // once: whether this Mac keeps up, and whether there is somebody
+		blog(LOG_INFO, "[depth-rgb-trails] looking for people takes %.1f ms a frame here; they fill %.0f%% of the picture now",
+		     looked / 1e8, 100.0 * size / sightSize);
+
+	pthread_mutex_lock(&lock);
+	if (personWidth != fw || personHeight != fh) {
+		free(person);
+		person = malloc((size_t)sightSize);
+		personWidth = fw;
+		personHeight = fh;
+	}
+	memcpy(person, sight, (size_t)sightSize);
+	personDirty = YES;
+	pthread_mutex_unlock(&lock);
+}
+
 /// Draws the filter's input into `picture`, at its own size.
 - (BOOL)capture:(obs_source_t *)target parent:(obs_source_t *)parent width:(uint32_t)sw height:(uint32_t)sh
 {
@@ -287,6 +432,9 @@ static void apply_look(obs_data_t *settings)
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "depth"), maskTexture);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "scale"), focalOverWidth);
 	gs_effect_set_float(gs_effect_get_param_by_name(effect, "cutoff"), atomic_load(&cutoff));
+	// Until Vision's first answer, all of the foreground gets the layers.
+	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "people"), peopleTexture);
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "only"), peopleTexture ? atomic_load(&people) : 0.0f);
 }
 
 /// The uniforms that Draw and Fly both read. An effect forgets every value when a technique ends, so they are set
@@ -313,7 +461,8 @@ static void apply_look(obs_data_t *settings)
 	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "keep"), &box);
 }
 
-/// Adds `picture` to the ring, scaled to the model's `w` x `h`, with what is foreground now as its alpha.
+/// Adds `picture` to the ring, scaled to the model's `w` x `h`, with what gets the layers now as its alpha: the
+/// foreground, or the people in it.
 - (void)storeWidth:(int)w height:(int)h
 {
 	if (count && clock - times[head] > 1.0) // the source was out of sight: its old frames are not a trail
@@ -429,18 +578,35 @@ static void apply_look(obs_data_t *settings)
 			gs_texture_set_image(maskTexture, (const uint8_t *)mask, w * sizeof(_Float16), false);
 			maskDirty = NO;
 		}
+		if (personDirty) {
+			if (peopleTexture && (gs_texture_get_width(peopleTexture) != (uint32_t)personWidth ||
+					      gs_texture_get_height(peopleTexture) != (uint32_t)personHeight)) {
+				gs_texture_destroy(peopleTexture);
+				peopleTexture = NULL;
+			}
+			if (!peopleTexture)
+				peopleTexture = gs_texture_create(personWidth, personHeight, GS_R8, 1, NULL, GS_DYNAMIC);
+			gs_texture_set_image(peopleTexture, person, personWidth, false);
+			personDirty = NO;
+		}
 		pthread_mutex_unlock(&lock);
 		if (maskTexture) {
 			[self storeWidth:w height:h];
 			if (count)
 				[self launch];
 			if (count && !atomic_exchange(&busy, true)) {
-				if ([self handOverWidth:w height:h])
+				if ([self handOverWidth:w height:h]) {
 					dispatch_async(queue, ^{
 						[self infer];
 						atomic_store(&self->busy, false);
 					});
-				else
+					// The same frame, if the people are wanted and the last look is over.
+					if (atomic_load(&people) > 0.0f && !atomic_exchange(&looking, true))
+						dispatch_async(eyes, ^{
+							[self findPeople];
+							atomic_store(&self->looking, false);
+						});
+				} else
 					atomic_store(&busy, false);
 			}
 		}
@@ -525,6 +691,7 @@ static void filter_update(void *data, obs_data_t *settings)
 	atomic_store(&filter->rim, (float)obs_data_get_double(settings, "width"));
 	atomic_store(&filter->glow, (float)obs_data_get_double(settings, "glow"));
 	atomic_store(&filter->still, (float)obs_data_get_double(settings, "still"));
+	atomic_store(&filter->people, obs_data_get_bool(settings, "people") ? 1.0f : 0.0f);
 	atomic_store(&filter->zoom, (float)obs_data_get_double(settings, "zoom"));
 	atomic_store(&filter->life, (float)obs_data_get_double(settings, "life"));
 	atomic_store(&filter->every, (float)obs_data_get_double(settings, "every"));
@@ -577,6 +744,8 @@ static void filter_destroy(void *data)
 	dispatch_sync(filter->queue, ^{ // after the frame in flight
 		[filter unload];
 	});
+	dispatch_sync(filter->eyes, ^{
+	});
 	obs_enter_graphics();
 	gs_effect_destroy(filter->effect);
 	gs_texrender_destroy(filter->picture);
@@ -584,6 +753,7 @@ static void filter_destroy(void *data)
 		gs_texrender_destroy(filter->ring[i]);
 	gs_stagesurface_destroy(filter->stage);
 	gs_texture_destroy(filter->maskTexture);
+	gs_texture_destroy(filter->peopleTexture);
 	obs_leave_graphics();
 }
 
@@ -618,6 +788,7 @@ static void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "width", 1.5);
 	obs_data_set_default_double(settings, "glow", 0.4);
 	obs_data_set_default_double(settings, "still", 1.0);
+	obs_data_set_default_bool(settings, "people", false);
 	obs_data_set_default_string(settings, "look", "");
 	obs_data_set_default_double(settings, "zoom", 0.0);
 	obs_data_set_default_double(settings, "life", 1.2);
@@ -663,6 +834,7 @@ static obs_properties_t *filter_properties(void *unused)
 	obs_properties_add_float_slider(properties, "width", "Outline width", 0.25, 4.0, 0.05);
 	obs_properties_add_float_slider(properties, "glow", "Light around an outline", 0.0, 1.0, 0.05);
 	obs_properties_add_float_slider(properties, "still", "Outline what stands still too (0: only what moves)", 0.0, 1.0, 0.05);
+	obs_properties_add_bool(properties, "people", "Layers for people only (not for a desk or a wall that is nearer than the cutoff)");
 	obs_properties_add_float_slider(properties, "zoom", "Outlines fly off: how much they grow (0: none; below 0 they shrink)", -0.9, 2.0, 0.05);
 	obs_properties_add_float_slider(properties, "life", "A flying outline lasts (seconds)", 0.3, 2.5, 0.1);
 	obs_properties_add_float_slider(properties, "every", "One flies off every (seconds; 0: only when a program says)", 0.0, 3.0, 0.1);

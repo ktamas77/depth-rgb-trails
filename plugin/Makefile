@@ -17,7 +17,7 @@ $(BUNDLE): plugin.m rgb_trails.effect Info.plist | $(OBS_SRC) $(SIMDE) build/inc
 	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	clang -bundle -fobjc-arc -O2 -Wall -arch arm64 -mmacosx-version-min=15.0 \
 		-I$(OBS_SRC)/libobs -Ibuild/include -I$(SIMDE) \
-		-F"$(OBS_APP)/Contents/Frameworks" -framework libobs -framework CoreML -framework Foundation \
+		-F"$(OBS_APP)/Contents/Frameworks" -framework libobs -framework CoreML -framework CoreVideo -framework Vision -framework Foundation \
 		plugin.m -o $(BUNDLE)/Contents/MacOS/$(NAME)
 	cp Info.plist $(BUNDLE)/Contents/
 	plutil -replace CFBundleShortVersionString -string $(VERSION) $(BUNDLE)/Contents/Info.plist

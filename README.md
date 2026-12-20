@@ -60,6 +60,7 @@ In OBS, right-click a source, choose **Filters**, and under Effect Filters add *
 | Outline width | 1.5 | Half the width of the line, in pixels of the model's input. At 640x360, 1.5 is a line some 9 pixels wide in a 1920-wide picture, and 0.45 one of some 3. |
 | Light around an outline | 0.4 | A soft glow around the line, three times as wide. 0 leaves the bare line. |
 | Outline what stands still too | 1 | At 1 everything nearer than the cutoff has an outline, which splits into its three colors when it moves. At 0 only what moves has one. |
+| Layers for people only | off | On, a desk, a laptop or a wall that is nearer than the cutoff gets no trail and no outline: only the people among the foreground do. Apple's Vision says where they are, beside the depth model (about 18 ms a frame on an M1 Max). Of several patches it takes for people, the largest one counts. The foreground stays sharp, and the blur is as before. |
 | Outlines fly off: how much they grow | 0 | Above 0, the outline of one moment leaves the person, grows about the middle of the layers' part of the picture and fades, each of its three colors at its own pace. 0 is off. Below 0 it shrinks instead, and is then mostly hidden behind the person. |
 | A flying outline lasts | 1.2 s | |
 | One flies off every | 0.5 s | While the layers show. At 0 one flies off only when a program says so. Three are in the air at the most. |
