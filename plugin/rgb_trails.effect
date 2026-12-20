@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Store keeps a frame with its foreground as alpha. Draw stacks, from the top: the foreground, three earlier
-// foregrounds in red, blue and green, and the background, blurred if asked.
+// foregrounds in three colors, filled or as outlines of light, and the background, blurred if asked.
 
 uniform float4x4 ViewProj;
 uniform texture2d image;  // the picture now
@@ -13,6 +13,13 @@ uniform float scale;      // meters = scale / inverse depth
 uniform float cutoff;     // meters: nearer is foreground
 uniform float opacity;    // of each colored layer
 uniform float2 texel;     // the blur's tap spacing in the stored frame, 0 for no blur
+uniform float4 tint1;     // the colors of the layers one, two and three delays old
+uniform float4 tint2;
+uniform float4 tint3;
+uniform float outline;    // 0: the layers are filled; 1: only their outlines are drawn, as light
+uniform float2 rim;       // an outline's half width in the stored frame
+uniform float still;      // 0: only what moves is outlined; 1: what stands still too
+uniform float4 area;      // left, top, right, bottom of the part of the picture that gets layers, each 0 to 1
 
 sampler_state linearClamp {
 	Filter    = Linear;
@@ -53,10 +60,33 @@ float3 Blurred(float2 uv)
 
 // One colored layer over what is below it: the stored foreground in shades of `tint`, never darker than a third,
 // so that dark clothes still show.
-float3 Layer(float3 below, float4 ghost, float3 tint)
+float3 Layer(float3 below, float4 ghost, float3 tint, float strength)
 {
 	float shade = 0.35 + 0.65 * dot(ghost.rgb, float3(0.299, 0.587, 0.114));
-	return below + (tint * shade - below) * ghost.a * opacity;
+	return below + (tint * shade - below) * ghost.a * strength;
+}
+
+// 1 inside the area that gets layers, 0 outside, blended over 3% of the picture: furniture that stands at the
+// cutoff flickers in and out of the foreground, and is kept out of the layers by an area around the player.
+float Inside(float2 uv)
+{
+	float2 from = smoothstep(area.xy - 0.03, area.xy, uv), to = 1.0 - smoothstep(area.zw, area.zw + 0.03, uv);
+	return from.x * from.y * to.x * to.y;
+}
+
+// How much the foreground changes between four places around a point: 1 on its outline, 0 away from it.
+// Only a clear step counts. A floor or a wall that runs through the cutoff leaves the foreground gradually,
+// and gets no line.
+float Change(float left, float right, float up, float down)
+{
+	return smoothstep(0.3, 0.9, max(max(left, right), max(up, down)) - min(min(left, right), min(up, down)));
+}
+
+// The outline of a stored foreground: a line, and a wider and fainter glow around it.
+// The textures are read where this is called: a texture is not handed to a function here.
+float Line(float l, float r, float u, float d, float l2, float r2, float u2, float d2)
+{
+	return Change(l, r, u, d) + 0.4 * Change(l2, r2, u2, d2);
 }
 
 float4 PSStore(VertData v_in) : TARGET
@@ -70,9 +100,37 @@ float4 PSTrails(VertData v_in) : TARGET
 	float3 result = color.rgb;
 	if (texel.x > 0.0)
 		result = Blurred(v_in.uv);
-	result = Layer(result, ghost3.Sample(linearClamp, v_in.uv), float3(0.0, 1.0, 0.0));
-	result = Layer(result, ghost2.Sample(linearClamp, v_in.uv), float3(0.0, 0.0, 1.0));
-	result = Layer(result, ghost1.Sample(linearClamp, v_in.uv), float3(1.0, 0.0, 0.0));
+	float inside = Inside(v_in.uv);
+	float filled = inside * opacity * (1.0 - outline);
+	result = Layer(result, ghost3.Sample(linearClamp, v_in.uv), tint3.rgb, filled);
+	result = Layer(result, ghost2.Sample(linearClamp, v_in.uv), tint2.rgb, filled);
+	result = Layer(result, ghost1.Sample(linearClamp, v_in.uv), tint1.rgb, filled);
+	float light = inside * opacity * outline;
+	if (light > 0.0) {
+		float2 uv = v_in.uv;
+		float2 x = float2(rim.x, 0.0), y = float2(0.0, rim.y);
+		// Where the outline of the foreground is now, no earlier outline is drawn, unless `still` asks for it:
+		// what stands still, a desk or a wall that is nearer than the cutoff, gets no line. Only what moves
+		// leaves one. The reach is that of an outline's glow and a little more.
+		float now = Change(recent.Sample(linearClamp, uv - 4.0 * x).a, recent.Sample(linearClamp, uv + 4.0 * x).a,
+				   recent.Sample(linearClamp, uv - 4.0 * y).a, recent.Sample(linearClamp, uv + 4.0 * y).a);
+		float moved = light * (1.0 - now * (1.0 - still));
+		result += tint3.rgb * moved *
+			  Line(ghost3.Sample(linearClamp, uv - x).a, ghost3.Sample(linearClamp, uv + x).a,
+			       ghost3.Sample(linearClamp, uv - y).a, ghost3.Sample(linearClamp, uv + y).a,
+			       ghost3.Sample(linearClamp, uv - 3.0 * x).a, ghost3.Sample(linearClamp, uv + 3.0 * x).a,
+			       ghost3.Sample(linearClamp, uv - 3.0 * y).a, ghost3.Sample(linearClamp, uv + 3.0 * y).a);
+		result += tint2.rgb * moved *
+			  Line(ghost2.Sample(linearClamp, uv - x).a, ghost2.Sample(linearClamp, uv + x).a,
+			       ghost2.Sample(linearClamp, uv - y).a, ghost2.Sample(linearClamp, uv + y).a,
+			       ghost2.Sample(linearClamp, uv - 3.0 * x).a, ghost2.Sample(linearClamp, uv + 3.0 * x).a,
+			       ghost2.Sample(linearClamp, uv - 3.0 * y).a, ghost2.Sample(linearClamp, uv + 3.0 * y).a);
+		result += tint1.rgb * moved *
+			  Line(ghost1.Sample(linearClamp, uv - x).a, ghost1.Sample(linearClamp, uv + x).a,
+			       ghost1.Sample(linearClamp, uv - y).a, ghost1.Sample(linearClamp, uv + y).a,
+			       ghost1.Sample(linearClamp, uv - 3.0 * x).a, ghost1.Sample(linearClamp, uv + 3.0 * x).a,
+			       ghost1.Sample(linearClamp, uv - 3.0 * y).a, ghost1.Sample(linearClamp, uv + 3.0 * y).a);
+	}
 	result += (color.rgb - result) * Foreground(v_in.uv);
 	return float4(result, color.a);
 }

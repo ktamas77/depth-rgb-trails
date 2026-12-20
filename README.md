@@ -10,6 +10,8 @@ The filter stacks five layers, from the top:
 4. the foreground three delays ago, in green
 5. the background, optionally blurred
 
+The three colors can be changed, and each copy can be drawn as a neon outline instead of a filled shape, or as both.
+
 What counts as foreground is decided by distance: everything nearer than a cutoff. The distance comes from Apple's [Depth Pro 2](https://github.com/apple-aiml-research/ml-depth-pro-2), a model that estimates the depth of every pixel from an ordinary camera picture, run on the Mac with Core ML.
 
 This is an independent project: it is not part of OBS or made by the OBS Project, and it is not an Apple project. The repository is a copy of Apple's Depth Pro 2 code with the plugin added in [`plugin/`](plugin). The Python package stays because it exports the models the plugin runs. It started from [Depth Background Removal](https://github.com/ktamas77/depth-background-removal), which uses the same model to make the background transparent.
@@ -51,10 +53,19 @@ In OBS, right-click a source, choose **Filters**, and under Effect Filters add *
 | Model input size | the model's default | Start with 640x360. A larger size gives a finer edge and costs speed. |
 | Foreground ends at | 1 m | The cutoff distance, in approximate meters. Move it until you are foreground and the room is not. |
 | Delay between layers | 150 ms | How far each colored copy is behind the one before, from 20 to 500 ms. |
-| Layer opacity | 0.6 | How solid each colored copy is. |
+| Layer opacity | 0.6 | How solid each colored copy is. 0 hides the copies and leaves the blur. |
+| Color of the first, second, third layer | red, blue, green | |
+| Outlines | 0 | 0 draws each copy filled, 1 draws only its outline, as light; between the two, both. |
+| Outline width | 1.5 | How far an outline reaches to each side, in pixels of the model's input. At 640x360, 1.5 is a line some 6 pixels wide in a 1920-wide picture. |
+| Outline what stands still too | 1 | At 1 everything nearer than the cutoff has an outline, which splits into its three colors when it moves. At 0 only what moves has one. |
+| Layers from the left, to the right, from the top, to the bottom edge at | 0, 1, 0, 1 | The part of the picture that gets copies and outlines, as fractions of its width and height. Put it around the person, and furniture that stands at the cutoff stays out of the layers. The blur is not limited by it. |
 | Background blur | 0 | 0 is off; up to 4. |
 
-Each copy shows the foreground in shades of its color, never darker than a third, so that dark clothes still leave a trail.
+Each filled copy shows the foreground in shades of its color, never darker than a third, so that dark clothes still leave a trail. An outline is drawn where the foreground ends against something clearly farther away; a floor or a wall that runs through the cutoff gets none.
+
+### Setting it from a program
+
+Opacity and the three colors can follow music or anything else: a program sets them over [obs-websocket](https://github.com/obsproject/obs-websocket) with `SetSourceFilterSettings` (`opacity`, and `color1`, `color2`, `color3` as OBS keeps a color, `0xAABBGGRR`). The model is not loaded again for such a change, and the opacity eases to a new value in about a tenth of a second, so ten values a second look continuous.
 
 ## Preview without OBS
 
@@ -83,7 +94,8 @@ So on that Mac the mask follows at 24 to 30 frames per second, depending on what
 ## Limits
 
 - The cutoff is in approximate meters. An OBS source carries no focal length, so the plugin assumes a lens about 71 degrees wide.
-- The foreground is one distance. A surface that sits right at the cutoff flickers in and out of it, and each flicker leaves colored copies behind for three delays. Move the cutoff away from that surface.
+- The foreground is one distance. A surface that sits right at the cutoff flickers in and out of it, and each flicker leaves colored copies or outlines behind for three delays. Move the cutoff away from that surface, or keep the surface out of the layers with the four edge settings.
+- Everything nearer than the cutoff is foreground, not only a person: a laptop or a desk in front has copies and outlines too, unless the four edge settings leave it out.
 - The mask is a frame or two behind the picture, which can show at the edge during fast motion.
 - The colored copies are kept at the model's input size, so they are softer than the picture. The 96 frames kept take about 90 MB of video memory at 640x360.
 - The blur is taken from the whole picture, so the foreground's colors bleed a little into the background next to it.

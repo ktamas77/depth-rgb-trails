@@ -17,7 +17,7 @@ OBS_DECLARE_MODULE()
 
 MODULE_EXPORT const char *obs_module_description(void)
 {
-	return "Trails the foreground of a source with red, blue and green delayed copies, with Depth Pro 2";
+	return "Trails the foreground of a source with three delayed copies or their outlines, in colors, with Depth Pro 2";
 }
 
 // Depth in meters is focal length / (width * inverse depth), and an OBS source carries no focal length.
@@ -34,7 +34,8 @@ enum { RING = 96 };
 @public
 	obs_source_t *source;
 	dispatch_queue_t queue; // loads and runs the model, one block at a time
-	_Atomic(float) cutoff, delay, opacity, blur;
+	_Atomic(float) cutoff, delay, opacity, blur, outline, rim, still, area[4]; // area: left, top, right, bottom
+	_Atomic(uint32_t) tints[3]; // the colors of the layers, as OBS keeps a color: 0xAABBGGRR
 	atomic_bool busy; // a frame is with the queue
 
 	// Graphics thread only.
@@ -44,6 +45,7 @@ enum { RING = 96 };
 	double times[RING];         // when each was stored, on `clock`
 	int head, count;            // the newest frame of the ring, and how many it holds
 	double clock;               // seconds of video so far
+	float shown;                // the opacity drawn, on its way to the one set
 	BOOL fresh;                 // OBS has moved to a new frame since the last one was stored
 	gs_stagesurf_t *stage;
 	gs_texture_t *maskTexture;
@@ -362,8 +364,23 @@ enum { RING = 96 };
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "ghost1"), [self frameAged:step]);
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "ghost2"), [self frameAged:2 * step]);
 	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "ghost3"), [self frameAged:3 * step]);
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), atomic_load(&opacity));
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), shown);
 	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "texel"), &texel);
+	static const char *const tintNames[] = {"tint1", "tint2", "tint3"};
+	for (int i = 0; i < 3; i++) {
+		struct vec4 tint;
+		vec4_from_rgba(&tint, atomic_load(&tints[i]));
+		gs_effect_set_vec4(gs_effect_get_param_by_name(effect, tintNames[i]), &tint);
+	}
+	struct vec2 reach; // an outline's half width, in the stored frame
+	float half = atomic_load(&rim);
+	vec2_set(&reach, half / gs_texture_get_width(recent), half / gs_texture_get_height(recent));
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "outline"), atomic_load(&outline));
+	gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "rim"), &reach);
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "still"), atomic_load(&still));
+	struct vec4 box;
+	vec4_set(&box, atomic_load(&area[0]), atomic_load(&area[1]), atomic_load(&area[2]), atomic_load(&area[3]));
+	gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "area"), &box);
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	while (gs_effect_loop(effect, "Draw"))
@@ -386,6 +403,15 @@ static void filter_update(void *data, obs_data_t *settings)
 	atomic_store(&filter->delay, (float)obs_data_get_int(settings, "delay") / 1000.0f);
 	atomic_store(&filter->opacity, (float)obs_data_get_double(settings, "opacity"));
 	atomic_store(&filter->blur, (float)obs_data_get_double(settings, "blur"));
+	atomic_store(&filter->outline, (float)obs_data_get_double(settings, "outline"));
+	atomic_store(&filter->rim, (float)obs_data_get_double(settings, "width"));
+	atomic_store(&filter->still, (float)obs_data_get_double(settings, "still"));
+	static const char *const sides[] = {"left", "top", "right", "bottom"};
+	for (int i = 0; i < 4; i++)
+		atomic_store(&filter->area[i], (float)obs_data_get_double(settings, sides[i]));
+	atomic_store(&filter->tints[0], (uint32_t)obs_data_get_int(settings, "color1"));
+	atomic_store(&filter->tints[1], (uint32_t)obs_data_get_int(settings, "color2"));
+	atomic_store(&filter->tints[2], (uint32_t)obs_data_get_int(settings, "color3"));
 	NSString *path = @(obs_data_get_string(settings, "model")), *function = @(obs_data_get_string(settings, "size"));
 	dispatch_async(filter->queue, ^{
 		[filter load:path function:function];
@@ -430,6 +456,9 @@ static void filter_tick(void *data, float seconds)
 	TrailsFilter *filter = (__bridge TrailsFilter *)data;
 	filter->clock += seconds;
 	filter->fresh = YES;
+	// The opacity eases to its setting in about a tenth of a second: a value that a program sends ten times a
+	// second, to follow music, does not step.
+	filter->shown += (atomic_load(&filter->opacity) - filter->shown) * (1.0f - expf(-seconds / 0.08f));
 }
 
 static void filter_render(void *data, gs_effect_t *unused)
@@ -443,6 +472,16 @@ static void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "delay", 150);
 	obs_data_set_default_double(settings, "opacity", 0.6);
 	obs_data_set_default_double(settings, "blur", 0.0);
+	obs_data_set_default_double(settings, "outline", 0.0);
+	obs_data_set_default_double(settings, "width", 1.5);
+	obs_data_set_default_double(settings, "still", 1.0);
+	obs_data_set_default_double(settings, "left", 0.0);
+	obs_data_set_default_double(settings, "top", 0.0);
+	obs_data_set_default_double(settings, "right", 1.0);
+	obs_data_set_default_double(settings, "bottom", 1.0);
+	obs_data_set_default_int(settings, "color1", 0xFF0000FF); // red, blue, green
+	obs_data_set_default_int(settings, "color2", 0xFFFF0000);
+	obs_data_set_default_int(settings, "color3", 0xFF00FF00);
 }
 
 static obs_properties_t *filter_properties(void *unused)
@@ -458,7 +497,17 @@ static obs_properties_t *filter_properties(void *unused)
 		obs_property_list_add_string(size, name.UTF8String, [@"res_" stringByAppendingString:name].UTF8String);
 	obs_properties_add_float_slider(properties, "cutoff", "Foreground ends at (approximate meters)", 0.2, 10.0, 0.05);
 	obs_properties_add_int_slider(properties, "delay", "Delay between layers (ms)", 20, 500, 10);
-	obs_properties_add_float_slider(properties, "opacity", "Layer opacity", 0.1, 1.0, 0.05);
+	obs_properties_add_float_slider(properties, "opacity", "Layer opacity (0 hides the layers)", 0.0, 1.0, 0.05);
+	obs_properties_add_color(properties, "color1", "Color of the first layer");
+	obs_properties_add_color(properties, "color2", "Color of the second layer");
+	obs_properties_add_color(properties, "color3", "Color of the third layer");
+	obs_properties_add_float_slider(properties, "outline", "Outlines (0: filled layers, 1: outlines only)", 0.0, 1.0, 0.05);
+	obs_properties_add_float_slider(properties, "width", "Outline width", 0.5, 4.0, 0.25);
+	obs_properties_add_float_slider(properties, "still", "Outline what stands still too (0: only what moves)", 0.0, 1.0, 0.05);
+	obs_properties_add_float_slider(properties, "left", "Layers from the left edge at", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "right", "Layers to the right edge at", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "top", "Layers from the top edge at", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(properties, "bottom", "Layers to the bottom edge at", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(properties, "blur", "Background blur (0 is off)", 0.0, 4.0, 0.25);
 	return properties;
 }
