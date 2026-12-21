@@ -103,6 +103,8 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	dispatch_queue_t queue; // loads and runs the model, one block at a time
 	dispatch_queue_t eyes;  // looks for people, one frame at a time, beside the model
 	_Atomic(float) people;  // 0: all that is nearer than the cutoff gets the layers; 1: only the people among it
+	_Atomic(float) motion;  // how much movement of the foreground raises the layers by itself (0: not at all)
+	_Atomic(float) moving;  // how much of the foreground changed between the model's last two answers
 	atomic_bool looking;    // a frame is with `eyes`
 	_Atomic(float) cutoff, delay, opacity, blur, outline, rim, glow, still, zoom, life, every;
 	_Atomic(float) area[4], keep[4]; // left, top, right, bottom: of the layers, and of the part that is kept as it is
@@ -119,6 +121,7 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	int head, count;            // the newest frame of the ring, and how many it holds
 	double clock;               // seconds of video so far
 	float shown;                // the opacity drawn, on its way to the one set
+	float stir;                 // `moving`, up at once and down in about a second
 	float eased[3];             // outline, width and glow as drawn, on their way to the ones set
 	long stores;                // frames stored so far
 	struct {
@@ -139,6 +142,7 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	int width, height;    // the model's input size, 0 until a model is loaded
 	uint8_t *input;       // RGBA, the frame the model runs on next
 	_Float16 *mask;       // inverse depth of the last frame it ran on
+	uint8_t *was;         // where the foreground was in the answer before, for `moving`
 	BOOL maskDirty;
 	uint8_t *person;      // where the people are in the last frame looked at, 255 on them
 	int personWidth, personHeight;
@@ -187,6 +191,7 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	pthread_mutex_destroy(&lock);
 	free(input);
 	free(mask);
+	free(was);
 	free(person);
 	free(sight);
 	free(label);
@@ -259,8 +264,10 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	pthread_mutex_lock(&lock);
 	free(input);
 	free(mask);
+	free(was);
 	input = calloc((size_t)w * h, 4);
 	mask = calloc((size_t)w * h, sizeof(_Float16));
+	was = calloc((size_t)w * h, 1);
 	width = w;
 	height = h;
 	maskDirty = YES; // all zero, which is infinitely far: no foreground until the model's first answer
@@ -311,6 +318,21 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 		for (int y = 0; y < h; y++)
 			memcpy(self->mask + y * w, (const _Float16 *)bytes + y * rowStride, w * sizeof(_Float16));
 		self->maskDirty = YES;
+		// How much moves: of the upper three quarters (the desk and the instrument are below), the points that came into
+		// the foreground or left it, as a part of the foreground. Arms that are raised or waved change many of them.
+		// ponytail: every second point each way; the people mask is not used, so a chair that is moved counts too.
+		const float near = focalOverWidth / fmaxf(atomic_load(&self->cutoff), 0.01f);
+		int changed = 0, fore = 0, seen = 0;
+		for (int y = 0; y < h * 3 / 4; y += 2)
+			for (int x = 0; x < w; x += 2) {
+				const int i = y * w + x;
+				const uint8_t f = (float)self->mask[i] > near;
+				changed += f != self->was[i];
+				fore += f;
+				seen++;
+				self->was[i] = f;
+			}
+		atomic_store(&self->moving, (float)changed / fmaxf(fore, 0.03f * seen));
 		pthread_mutex_unlock(&self->lock);
 	}];
 }
@@ -501,7 +523,7 @@ static int largest_patch(uint8_t *m, int w, int h, int32_t *label, int32_t *todo
 	if (told != pulseSeen)
 		owed = YES;
 	pulseSeen = told;
-	if (gap > 0.0 && atomic_load(&opacity) > 0.02f && clock - lastFlight >= gap)
+	if (gap > 0.0 && shown > 0.02f && clock - lastFlight >= gap)
 		owed = YES;
 	if (atomic_load(&zoom) == 0.0f)
 		owed = NO;
@@ -692,6 +714,7 @@ static void filter_update(void *data, obs_data_t *settings)
 	atomic_store(&filter->glow, (float)obs_data_get_double(settings, "glow"));
 	atomic_store(&filter->still, (float)obs_data_get_double(settings, "still"));
 	atomic_store(&filter->people, obs_data_get_bool(settings, "people") ? 1.0f : 0.0f);
+	atomic_store(&filter->motion, (float)obs_data_get_double(settings, "motion"));
 	atomic_store(&filter->zoom, (float)obs_data_get_double(settings, "zoom"));
 	atomic_store(&filter->life, (float)obs_data_get_double(settings, "life"));
 	atomic_store(&filter->every, (float)obs_data_get_double(settings, "every"));
@@ -764,7 +787,11 @@ static void filter_tick(void *data, float seconds)
 	filter->fresh = YES;
 	// The opacity eases to its setting in about a tenth of a second: a value that a program sends ten times a
 	// second, to follow music, does not step.
-	filter->shown += (atomic_load(&filter->opacity) - filter->shown) * (1.0f - expf(-seconds / 0.08f));
+	// Movement raises them too, as far as `motion` says: a tenth of the foreground changing is a little, a third is all.
+	const float moved = fminf(1.0f, fmaxf(0.0f, (atomic_load(&filter->moving) - 0.08f) / 0.25f));
+	filter->stir += (moved - filter->stir) * (1.0f - expf(-seconds / (moved > filter->stir ? 0.05f : 0.6f)));
+	const float want = fmaxf(atomic_load(&filter->opacity), atomic_load(&filter->motion) * filter->stir);
+	filter->shown += (want - filter->shown) * (1.0f - expf(-seconds / 0.08f));
 	// The outline's settings ease too, in about half a second: a new look is a handover, not a cut. An outline
 	// that is in the air keeps the growth and the width it left with.
 	float part = 1.0f - expf(-seconds / 0.15f);
@@ -789,6 +816,7 @@ static void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "glow", 0.4);
 	obs_data_set_default_double(settings, "still", 1.0);
 	obs_data_set_default_bool(settings, "people", false);
+	obs_data_set_default_double(settings, "motion", 0.0);
 	obs_data_set_default_string(settings, "look", "");
 	obs_data_set_default_double(settings, "zoom", 0.0);
 	obs_data_set_default_double(settings, "life", 1.2);
@@ -822,6 +850,7 @@ static obs_properties_t *filter_properties(void *unused)
 	obs_properties_add_float_slider(properties, "cutoff", "Foreground ends at (approximate meters)", 0.2, 10.0, 0.05);
 	obs_properties_add_int_slider(properties, "delay", "Delay between layers (ms)", 20, 500, 10);
 	obs_properties_add_float_slider(properties, "opacity", "Layer opacity (0 hides the layers)", 0.0, 1.0, 0.05);
+	obs_properties_add_float_slider(properties, "motion", "Movement shows the layers too, up to (0: off)", 0.0, 1.0, 0.05);
 	obs_properties_add_color(properties, "color1", "Color of the first layer");
 	obs_properties_add_color(properties, "color2", "Color of the second layer");
 	obs_properties_add_color(properties, "color3", "Color of the third layer");
